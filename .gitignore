@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Your content and generated books
+raw/
+*.epub
+*.pdf
+cover.*
+
+# OS
+.DS_Store

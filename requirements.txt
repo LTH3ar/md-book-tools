@@ -1,0 +1,2 @@
+markdown>=3.4
+pymupdf>=1.24.3
