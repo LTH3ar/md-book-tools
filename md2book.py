@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """Merge chapter Markdown files into an EPUB and/or PDF, with a table of contents.
 
-Expected file names:  <Novel name> - Chapter <number and/or words>.md
-    e.g.  My Novel - Chapter 01.md
-          My Novel - Chapter 320.2 (Side story 1).md
-          My Novel - Chapter 343 (Epilogue).md
+Chapter file names are detected automatically: the text shared by all names (e.g.
+"My Novel - Chapter ") is removed and the rest is the chapter, sorted naturally:
+    My Novel - Chapter 01.md, ... 320.md, 320.2 (Side story 1).md, 343 (Epilogue).md
+    001 - The Beginning.md, 002 - The Road.md
+    Ch1.md, Ch2.md, ... Ch10.md
+If that's not right, describe the names with --name-format, e.g.
+    --name-format "{novel} - Chapter {chapter}"     (the classic format)
+    --name-format "{chapter} - {title}"
+    --name-format "Vol 1 Ch {chapter} {*}"          ({*} = anything, ignored)
+    --name-format "re:^(?P<chapter>\\d+)_(?P<title>.+)$"   (regex)
+Check the result first with --list.
 
 Usage:
     python3 md2book.py [input_dir] [-t TITLE] [-a AUTHOR ...] [-s SERIES] [--status STATUS] [-c COVER]
@@ -23,16 +30,31 @@ import re
 import sys
 import uuid
 import zipfile
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 
 try:
     import markdown
 except ImportError:
     sys.exit("Missing package 'markdown'. Run ./setup.sh (or: pip install markdown pymupdf)")
 
-FILE_RE = re.compile(r"^(?P<novel>.+) - Chapter (?P<label>.+)\.md$", re.IGNORECASE)
-NUM_RE = re.compile(r"^(?P<num>\d+(?:\.\d+)*)\s*(?P<rest>.*)$")
+DEFAULT_FORMAT = "{novel} - Chapter {chapter}"
+NOT_LETTER = r"(?![^\W\d_])"                     # a word in a format must end where a word ends
+TITLE_SEP = re.compile(r"[\s\-_.:,#|~–—]+")       # literal made only of these before {title} is optional
+
+
+class BookError(Exception):
+    """A problem to show to the user (CLI: printed and exit; UI: message box)."""
+NUM_RE = re.compile(r"^(?P<num>\d+(?:\.\d+)*)(?P<rest>.*)$")
 FRONT_WORDS = ("prologue", "prolog", "preface", "foreword", "introduction", "intro")
+BACK_WORDS = ("epilogue", "afterword", "postscript", "author's note", "author note")
+LEADING_CHAPTER_WORD = re.compile(r"^(?:chapter|chap|ch|episode|ep|c)[\s_.#:\-]*(?=\d)", re.IGNORECASE)
+PLACEHOLDERS = {"novel": r"(?P<novel>.+?)",
+                # whole number first (+ optional "(Side story)"), otherwise any text
+                "chapter": r"(?P<chapter>\d+(?:\.\d+)*(?:\s*[(\[][^)\]]*[)\]])?|.+?)",
+                "title": r"(?P<title>.*?)", "*": r".*?"}
+CHAPTER_WORD_END = re.compile(r"(?:^|(?<=[\s_.\-]))(?:chapter|chap|ch|episode|ep|part|pt|c)$", re.IGNORECASE)
+SEPARATORS = " -_.:#,"
+NAME_TRIM = " -_:#,"          # like SEPARATORS, but keeps a final "." of a name/title
 INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 XML_ENTITIES = {"amp", "lt", "gt", "quot", "apos"}
 
@@ -58,75 +80,368 @@ def xml_safe_entities(markup: str) -> str:
     return re.sub(r"&([A-Za-z][A-Za-z0-9]*);", repl, markup)
 
 
+def natural_key(text):
+    """'Chapter 10' sorts after 'Chapter 9'; '320.2' after '320' and before '321'."""
+    return tuple((0, int(t)) if t.isdigit() else (1, t.lower()) for t in re.split(r"(\d+)", text) if t)
+
+
 class Chapter:
-    def __init__(self, path, novel, label):
+    def __init__(self, path, novel, label, extra_title=""):
         self.path = path
-        self.label = label.strip()
+        self.label = LEADING_CHAPTER_WORD.sub("", label.strip())
+        extra = f": {extra_title}" if extra_title else ""
         m = NUM_RE.match(self.label)
         if m:
             parts = m.group("num").split(".")
             self.number = ".".join(str(int(p)) for p in parts)   # "01" -> "1"
             rest = m.group("rest").strip()
-            self.sort_key = (1, tuple(int(p) for p in parts), rest.lower())
-            self.title = f"Chapter {self.number}" + (f" {rest}" if rest else "")
-        else:  # words only, e.g. "Prologue"
+            if rest and rest[0] not in "([":                      # "12 - The Return" -> ": The Return"
+                rest = rest.lstrip(SEPARATORS).strip()
+                rest = f": {rest}" if rest else ""
+            elif rest:                                            # "343 (Epilogue)" stays as is
+                rest = f" {rest}"
+            self.sort_key = (1, natural_key(self.label))
+            self.title = f"Chapter {self.number}{rest}{extra}"
+        else:  # words only, e.g. "Prologue", "Side Story 2"
             self.number = None
             first = self.label.lower()
-            self.sort_key = (0 if first.startswith(FRONT_WORDS) else 2, (), first)
-            self.title = self.label if first.startswith(FRONT_WORDS) else f"Chapter {self.label}"
+            group = 0 if first.startswith(FRONT_WORDS) else 3 if first.startswith(BACK_WORDS) else 2
+            self.sort_key = (group, natural_key(self.label))
+            self.title = f"{self.label}{extra}"
 
-        with open(path, encoding="utf-8-sig") as f:
-            text = f.read().replace("\r\n", "\n").replace("\r", "\n")
-        # Drop the leading "# <Novel> - Chapter X" heading; the book adds its own.
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                text = f.read().replace("\r\n", "\n").replace("\r", "\n")
+        except (OSError, UnicodeDecodeError) as e:
+            raise BookError(f"Can't read {os.path.basename(path)}: {e}")
+        # Drop a leading "# ..." heading; the book adds its own. If the heading holds a real
+        # chapter title (not just the file name again), use it.
         lines = text.lstrip("\n").split("\n")
         if lines and re.match(r"#\s", lines[0]):
             heading = lines[0].lstrip("#").strip()
             prefix = f"{novel} - "
-            if heading.startswith(prefix) and len(heading) > len(prefix):
+            if novel and heading.startswith(prefix) and len(heading) > len(prefix):
                 heading = heading[len(prefix):]
-            if heading and heading.lower() != self.label.lower() and \
-                    heading.lower() != f"chapter {self.label}".lower():
-                self.title = heading          # heading has a better/longer title
+            stem = os.path.splitext(os.path.basename(path))[0]
+            same = {self.label.lower(), f"chapter {self.label}".lower(), self.title.lower(), stem.lower()}
+            repeats_name = stem.lower().endswith(heading.lower())   # "# <file name>" or its tail
+            if heading and heading.lower() not in same and not repeats_name:
+                if self.number and not re.search(r"\d", heading):
+                    self.title = f"Chapter {self.number}: {heading}"   # "# The Beginning"
+                else:
+                    self.title = heading                                # "# Chapter 1: The Beginning"
             lines = lines[1:]
         self.markdown = "\n".join(lines).strip()
-        self.html = xml_safe_entities(markdown.markdown(self.markdown, output_format="xhtml"))
+        self._html = None
+
+    @property
+    def html(self):
+        """The chapter body as XHTML (converted on first use, so previews stay fast)."""
+        if self._html is None:
+            self._html = xml_safe_entities(markdown.markdown(self.markdown, output_format="xhtml"))
+        return self._html
 
 
-def collect_chapters(input_dir, novel=None):
+def format_to_regex(fmt):
+    """Turn a name format like '{novel} - Chapter {chapter}' into a regex for the file name
+    (without '.md'). '{Chapter|Ch}' matches either word. A separator right before {title}
+    (' - ', ': ', '_' ...) is optional, so files without a title still match.
+    're:<regex>' uses a regex directly; it needs a (?P<chapter>...) group."""
+    fmt = fmt.strip()
+    if fmt.lower().endswith(".md"):
+        fmt = fmt[:-3]
+    try:
+        if fmt.startswith("re:"):
+            rx = re.compile(fmt[3:], re.IGNORECASE)
+        else:
+            out, prev_sep = [], False
+            for part in re.split(r"(\{[^{}]*\})", fmt):
+                if part.startswith("{") and part.endswith("}"):
+                    key = part[1:-1].strip()
+                    if "|" in key:                                  # {Chapter|Ch|Chap}
+                        words = sorted((w.strip() for w in key.split("|") if w.strip()), key=len, reverse=True)
+                        alts = "|".join(r"\s*".join(map(re.escape, w.split())) for w in words)
+                        out.append(f"(?:{alts}){NOT_LETTER}")
+                        prev_sep = False
+                        continue
+                    key = key.lower()
+                    if key not in PLACEHOLDERS:
+                        raise BookError(f"Unknown placeholder {part} in the name format. Use {{novel}}, "
+                                        "{chapter}, {title}, {*} or alternatives like {Chapter|Ch}.")
+                    if key == "title" and prev_sep:
+                        out[-1] = f"(?:{out[-1]})?"
+                    out.append(PLACEHOLDERS[key])
+                    prev_sep = False
+                elif part:  # literal text; any run of spaces may be 0+ spaces; words end at a word end
+                    words = re.split(r"\s+", part)
+                    out.append(r"\s*".join(re.escape(w) + (NOT_LETTER if w[-1:].isalpha() else "")
+                                           for w in words))
+                    prev_sep = bool(TITLE_SEP.fullmatch(part))
+            rx = re.compile("^" + "".join(out) + "$", re.IGNORECASE)
+    except re.error as e:
+        raise BookError(f"Invalid name format '{fmt}': {e}")
+    if "chapter" not in rx.groupindex:
+        raise BookError("The name format must contain {chapter} (or a (?P<chapter>...) group for re:).")
+    return rx
+
+
+def auto_split(stems):
+    """Find the text shared by all names at the start/end; the part in between is the chapter."""
+    if len(stems) < 2:
+        return "", ""
+    prefix = os.path.commonprefix(stems)
+    prefix = re.sub(r"[\d.]*\d[\d.]*$", "", prefix)       # never cut into the chapter number
+    suffix = os.path.commonprefix([s[::-1] for s in stems])[::-1]
+    suffix = re.sub(r"^[\d.]*\d[\d.]*", "", suffix)
+    shortest = min(len(s) for s in stems)
+    if len(prefix) + len(suffix) >= shortest:
+        suffix = ""
+    return prefix, suffix
+
+
+def novel_from_prefix(prefix):
+    """'My Novel - Chapter ' -> 'My Novel'"""
+    name = prefix.strip(SEPARATORS)
+    name = CHAPTER_WORD_END.sub("", name).strip(NAME_TRIM)
+    return re.sub(r"\s+", " ", name.replace("_", " ")).strip()
+
+
+Collection = namedtuple("Collection", "novel chapters how skipped warnings extras")
+
+
+def list_chapter_files(input_dir):
+    return sorted(n for n in os.listdir(input_dir)
+                  if n.lower().endswith(".md") and not n.startswith("."))
+
+
+def collect_chapters(input_dir, novel=None, name_format=None, include_unmatched=False):
+    """Find, parse and sort the chapter files. Returns a Collection; raises BookError.
+    include_unmatched: keep files that don't fit name_format (e.g. "Prologue", "Afterword"),
+    titled by their file name without the novel name."""
+    if not os.path.isdir(input_dir):
+        raise BookError(f"Folder not found: {input_dir}")
+    names = list_chapter_files(input_dir)
+    if not names:
+        raise BookError(f"No .md files found in {input_dir}")
+    stems = [n[:-3] for n in names]
+    fallback_novel = os.path.basename(os.path.abspath(input_dir))
+
+    # Without --name-format: use the classic "<Novel> - Chapter <x>" format if most files fit
+    # (this also keeps several novels in one folder apart); otherwise auto-detect.
+    if name_format is None:
+        classic = format_to_regex(DEFAULT_FORMAT)
+        if sum(1 for s in stems if classic.match(s)) * 2 > len(stems):
+            name_format = DEFAULT_FORMAT
+
     groups, skipped = defaultdict(list), []
-    for name in os.listdir(input_dir):
-        if not name.lower().endswith(".md"):
-            continue
-        m = FILE_RE.match(name)
-        if not m:
-            skipped.append(name)
-            continue
-        groups[m.group("novel").strip()].append((name, m.group("label")))
-    if skipped:
-        print(f"Skipping {len(skipped)} file(s) not named '<Novel> - Chapter <x>.md':")
-        for s in sorted(skipped):
-            print(f"   {s}")
+    if name_format:
+        rx = format_to_regex(name_format)
+        for name, stem in zip(names, stems):
+            m = rx.match(stem)
+            if not m or not (m.group("chapter") or "").strip():
+                skipped.append(name)
+                continue
+            found = m.groupdict()
+            key = (found.get("novel") or "").strip(NAME_TRIM)
+            chapter = m.group("chapter")
+            title = (found.get("title") or "").strip(NAME_TRIM)
+            if title and not NUM_RE.match(chapter.strip()) and m.end("chapter") == m.start("title"):
+                chapter, title = chapter + found["title"], ""   # "Prologue", not "P" + "rologue"
+            groups[key].append((name, chapter.strip(" -_:#,"), title))
+        how = f"name format \"{name_format}\""
+    else:
+        numbered = [s for s in stems if re.search(r"\d", s)]
+        prefix, suffix = auto_split(numbered or stems)
+        key = novel_from_prefix(prefix)
+        raw_novel = prefix.strip(SEPARATORS)
+        raw_novel = CHAPTER_WORD_END.sub("", raw_novel).strip(NAME_TRIM)
+        for name, stem in zip(names, stems):
+            if stem.startswith(prefix) and stem.endswith(suffix) and \
+                    len(stem) > len(prefix) + len(suffix):
+                label = stem[len(prefix):len(stem) - len(suffix)]
+            elif raw_novel and stem.lower().startswith(raw_novel.lower()):
+                label = stem[len(raw_novel):]          # e.g. "My Novel - Afterword"
+            else:
+                label = stem
+            groups[key].append((name, label.strip(SEPARATORS) or stem, ""))
+        shown = f"\"{prefix}<chapter>{suffix}\"" if prefix or suffix else "\"<chapter>\""
+        how = f"auto-detected {shown}"
+
+    extras = []
+    if name_format and not groups:
+        raise BookError(f"No file matches the pattern {name_format}")
+    if skipped and include_unmatched and name_format:
+        known = [n for n in groups if n] + ([novel] if novel else [])
+        target = novel if novel is not None else (next(iter(groups)) if len(groups) == 1 else None)
+        if target is not None:
+            for name in skipped:
+                label = name[:-3]
+                for n in sorted(known, key=len, reverse=True):
+                    if label.lower().startswith(n.lower()) and len(label) > len(n):
+                        label = label[len(n):]
+                        break
+                groups[target].append((name, label.strip(SEPARATORS) or name[:-3], ""))
+            extras, skipped = skipped, []
     if not groups:
-        sys.exit(f"No chapter files found in {input_dir}")
+        raise BookError(f"No chapter files matched {how} in {input_dir}.\n"
+                        "Check the names with --list, or set the pattern with --name-format.")
+    if novel is not None and novel not in groups:
+        match = [n for n in groups if n.lower() == novel.strip().lower()]
+        novel = match[0] if match else (None if len(groups) > 1 else next(iter(groups)))
+        if novel is None:
+            raise BookError("No chapters found for that novel. Novels in the folder:\n"
+                            + "\n".join(f"   {n or '(no name)'}  ({len(v)} chapters)"
+                                         for n, v in sorted(groups.items())))
     if novel is None:
         if len(groups) > 1:
-            print("Several novels found; choose one with --novel:")
-            for n, items in sorted(groups.items()):
-                print(f"   {n}  ({len(items)} chapters)")
-            sys.exit(1)
+            raise BookError("Several novels found; choose one with --novel:\n"
+                            + "\n".join(f"   {n or '(no name)'}  ({len(v)} chapters)"
+                                         for n, v in sorted(groups.items())))
         novel = next(iter(groups))
-    elif novel not in groups:
-        sys.exit(f"No chapters found for novel: {novel}")
+    other = sorted(f for n, items in groups.items() if n != novel for f, _, _ in items)
 
-    chapters = [Chapter(os.path.join(input_dir, f), novel, label) for f, label in groups[novel]]
+    chapters = [Chapter(os.path.join(input_dir, f), novel, label, title)
+                for f, label, title in groups[novel]]
     chapters.sort(key=lambda c: c.sort_key)
-    seen = defaultdict(list)
+    seen, warnings = defaultdict(list), []
     for c in chapters:
         seen[c.title.lower()].append(os.path.basename(c.path))
     for title, files in seen.items():
         if len(files) > 1:
-            print(f"Warning: duplicate chapter '{title}': {files}")
-    return novel, chapters
+            warnings.append(f"Duplicate chapter '{title}': {', '.join(files)}")
+    if other:
+        warnings.append(f"{len(other)} file(s) belong to other novels and were left out")
+    return Collection(novel or fallback_novel, chapters, how, skipped, warnings, extras)
+
+
+# ------------------------------------------------------------------ pattern from an example
+MARKS = ("novel", "word", "number", "title")      # in the order they usually appear
+MARK_TOKENS = {"novel": "{novel}", "number": "{chapter}", "title": "{title}"}
+
+
+def _word_token(text):
+    """'Chapter' -> 'Chapter';  'Chapter, Ch, Chap' -> '{Chapter|Ch|Chap}'"""
+    words = [w.strip() for w in re.split(r"[,|/]", text) if w.strip()]
+    return words[0] if len(words) == 1 else "{" + "|".join(words) + "}"
+
+
+def build_format(example, marks, spans=None):
+    """Build a name format from one example file name and the parts marked in it.
+
+    marks: {"novel": "My Novel", "word": "Chapter" or "Chapter, Ch", "number": "01",
+            "title": "The Beginning"}  (empty = not in the name; "number" is required)
+    spans: optional {"novel": (start, end), ...} where a part was selected in the example.
+    The first word of "word" must appear in the example; extra words are alternatives.
+    Returns the format string; raises BookError if a part can't be found.
+    """
+    if example.lower().endswith(".md"):
+        example = example[:-3]
+    if not (marks.get("number") or "").strip():
+        raise BookError("Mark the chapter number (Numbering) in the example.")
+    if "{" in example or "}" in example:
+        raise BookError("File names containing { or } aren't supported by the pattern builder.")
+    spans = spans or {}
+    found, pos = {}, 0
+    for key in MARKS:
+        text = (marks.get(key) or "").strip()
+        if not text:
+            continue
+        needle = text
+        if key == "word":   # any of the alternatives, preferring one at the marked spot / longest
+            words = sorted((w.strip() for w in re.split(r"[,|/]", text) if w.strip()), key=len, reverse=True)
+            span = spans.get(key)
+            picked = [w for w in words if span and example[span[0]:span[1]].strip().lower() == w.lower()]
+            picked = picked or [w for w in words if re.search(rf"(?<![^\W\d_]){re.escape(w.lower())}{NOT_LETTER}",
+                                                               example.lower())]
+            needle = picked[0] if picked else words[0]
+        span = spans.get(key)
+        if span and example[span[0]:span[1]].strip().lower() == needle.lower():
+            start = span[0] + (len(example[span[0]:span[1]]) - len(example[span[0]:span[1]].lstrip()))
+        else:
+            pat = re.escape(needle.lower())
+            if key == "word":
+                pat = rf"(?<![^\W\d_]){pat}{NOT_LETTER}"
+            if key == "number" and needle[:1].isdigit():
+                pat = rf"(?<!\d){pat}(?!\d)"        # "1" shouldn't match inside "10"
+            hit = re.compile(pat).search(example.lower(), pos) or re.compile(pat).search(example.lower())
+            start = hit.start() if hit else -1
+        if start < 0:
+            label = {"novel": "Novel title", "word": "Chapter", "number": "Numbering",
+                     "title": "Chapter title"}[key]
+            raise BookError(f"{label} '{needle}' isn't in the example file name.")
+        found[key] = (start, start + len(needle), text)
+        pos = start + len(needle)
+
+    ordered = sorted(found.items(), key=lambda kv: kv[1][0])
+    for (k1, (s1, e1, _)), (k2, (s2, e2, _)) in zip(ordered, ordered[1:]):
+        if s2 < e1:
+            raise BookError(f"The marked parts '{example[s1:e1]}' and '{example[s2:e2]}' overlap.")
+
+    out, cursor = [], 0
+    for key, (start, end, text) in ordered:
+        out.append(example[cursor:start])                 # literal text between parts
+        out.append(_word_token(text) if key == "word" else MARK_TOKENS[key])
+        cursor = end
+    rest = example[cursor:]
+    # "(Side story 1)" etc. right after the number belongs to the chapter; let other files vary there
+    if ordered[-1][0] == "number" and re.fullmatch(r"\s*[(\[].*[)\]]\s*", rest):
+        rest = ""
+    out.append(rest)
+    return "".join(out)
+
+
+def guess_marks(example, stems):
+    """Guess the parts of an example file name, using what all file names share.
+    Returns (marks, spans) in the form build_format() takes."""
+    if example.lower().endswith(".md"):
+        example = example[:-3]
+    marks, spans = dict.fromkeys(MARKS, ""), {}
+    numbered = [s for s in stems if re.search(r"\d", s)]
+    prefix, suffix = auto_split(numbered or stems)
+    if not example.startswith(prefix) or not example.endswith(suffix):
+        prefix, suffix = "", ""
+    if not prefix:   # no shared start: take the text before the first number
+        m = re.match(r"^(\D*)", example)
+        prefix = m.group(1) if m and re.search(r"\d", example) else ""
+
+    def mark(key, start, end):
+        text = example[start:end]
+        lead = len(text) - len(text.lstrip(NAME_TRIM))
+        text = text.strip(NAME_TRIM) if key == "novel" else text.strip()
+        if text:
+            start += lead if key == "novel" else len(example[start:end]) - len(example[start:end].lstrip())
+            marks[key], spans[key] = text, (start, start + len(text))
+
+    head_end = len(prefix.rstrip(SEPARATORS))
+    m = re.search(r"(?:^|(?<=[\s_.\-]))(chapter|chap|ch|episode|ep|part|pt|c)$",
+                  example[:head_end], re.IGNORECASE)
+    if m:
+        mark("word", m.start(1), m.end(1))
+        head_end = m.start(1)
+    mark("novel", 0, head_end)
+    m = re.compile(r"\s*(?:(chapter|chap|ch|episode|ep|c)[\s_.#:\-]*)?(\d+(?:\.\d+)*)(.*)$", re.IGNORECASE
+                   ).match(example, len(prefix), len(example) - len(suffix))
+    if m:
+        if m.group(1) and not marks["word"]:
+            mark("word", m.start(1), m.end(1))
+        mark("number", m.start(2), m.end(2))
+        rest = m.group(3)
+        if rest.strip() and rest.strip()[0] not in "([":
+            offset = m.start(3) + (len(rest) - len(rest.lstrip(SEPARATORS)))
+            mark("title", offset, m.end(3))
+    if marks["word"]:   # other files may use other words at the same spot ("Ch", "Chap" ...)
+        start = spans["word"][0]
+        lead = example[:start]
+        used = {marks["word"].lower(): marks["word"]}
+        for stem in stems:
+            if stem[:start].lower() == lead.lower():
+                w = re.match(r"(chapter|chap|ch|episode|ep|c)(?![^\W\d_])", stem[start:], re.IGNORECASE)
+                if w:
+                    used.setdefault(w.group(1).lower(), w.group(1))
+        if len(used) > 1:
+            others = sorted((v for k, v in used.items() if k != marks["word"].lower()), key=len, reverse=True)
+            marks["word"] = ", ".join([marks["word"]] + others)
+    return marks, spans
 
 
 # ------------------------------------------------------------------ cover
@@ -184,14 +499,14 @@ def load_cover(path):
     try:
         import pymupdf
     except ImportError:
-        sys.exit("Missing package 'pymupdf' (needed for the cover). Run ./setup.sh (or: pip install pymupdf)")
+        raise BookError("Missing package 'pymupdf' (needed for the cover). Run ./setup.sh (or: pip install pymupdf)")
     ext = os.path.splitext(path)[1].lower()
     try:
         pix = pymupdf.Pixmap(path)
     except Exception:
         data = convert_to_jpeg(path)        # e.g. WebP/HEIC: not readable by PyMuPDF
         if data is None:
-            sys.exit(f"Can't read cover image: {path}\nPlease convert it to JPG or PNG.")
+            raise BookError(f"Can't read cover image: {path}\nPlease convert it to JPG or PNG.")
         pix = pymupdf.Pixmap(data)
         return {"path": path, "data": data, "ext": "jpg", "media_type": "image/jpeg",
                 "width": pix.width, "height": pix.height}
@@ -373,7 +688,7 @@ def build_pdf(book, chapters, out_path, paper, cover=None):
     try:
         import pymupdf
     except ImportError:
-        sys.exit("Missing package 'pymupdf' (needed for PDF). Run ./setup.sh (or: pip install pymupdf)")
+        raise BookError("Missing package 'pymupdf' (needed for PDF). Run ./setup.sh (or: pip install pymupdf)")
 
     page_rect = pymupdf.paper_rect(paper)
     offset = 1 if cover else 0          # the cover takes the first page
@@ -493,6 +808,13 @@ def main():
     p.add_argument("--status", help="e.g. Completed, Ongoing, Hiatus")
     p.add_argument("-c", "--cover", help="cover image (JPG/PNG recommended)")
     p.add_argument("--no-cover", action="store_true", help="don't use or ask for a cover image")
+    p.add_argument("-n", "--name-format",
+                   help='how chapter files are named, e.g. "{novel} - Chapter {chapter}" or '
+                        '"{chapter} - {title}" ({*} = ignore); default: auto-detect')
+    p.add_argument("-u", "--include-unmatched", action="store_true",
+                   help="with --name-format: keep files that don't match (e.g. Prologue, Afterword)")
+    p.add_argument("-l", "--list", action="store_true",
+                   help="only show the detected chapter order and titles, then stop")
     p.add_argument("--novel", help="which novel to use if the folder has several")
     p.add_argument("-o", "--output-dir", default=here, help="where to write the files (default: script folder)")
     p.add_argument("-f", "--format", choices=["both", "epub", "pdf"], default="both")
@@ -500,11 +822,21 @@ def main():
     p.add_argument("--lang", default="en", help="book language code (default: en)")
     args = p.parse_args()
 
-    if not os.path.isdir(args.input_dir):
-        sys.exit(f"Input folder not found: {args.input_dir}")
-    novel, chapters = collect_chapters(args.input_dir, args.novel)
-    print(f"Found {len(chapters)} chapters of '{novel}' "
+    found = collect_chapters(args.input_dir, args.novel, args.name_format, args.include_unmatched)
+    novel, chapters, how = found.novel, found.chapters, found.how
+    if found.skipped:
+        print(f"Skipping {len(found.skipped)} file(s) that don't match {how}:")
+        for name in found.skipped:
+            print(f"   {name}")
+    for w in found.warnings:
+        print(f"Warning: {w}")
+    print(f"Found {len(chapters)} chapters of '{novel}' using {how} "
           f"({chapters[0].title} … {chapters[-1].title})\n")
+    if args.list:
+        width = max(len(c.title) for c in chapters)
+        for i, c in enumerate(chapters, start=1):
+            print(f"{i:>4}. {c.title:<{width}}  <- {os.path.basename(c.path)}")
+        return
 
     title = args.title or ask("Title", novel)
     authors = split_authors(args.author) or split_authors([ask("Author(s), comma-separated", "Unknown")])
@@ -515,7 +847,7 @@ def main():
         if args.cover:
             cover_path = clean_path(args.cover)
             if not os.path.isfile(cover_path):
-                sys.exit(f"Cover image not found: {cover_path}")
+                raise BookError(f"Cover image not found: {cover_path}")
         else:
             cover_path = ""
             default = find_default_cover(here, args.input_dir)
@@ -547,4 +879,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BookError as e:
+        sys.exit(str(e))
+    except KeyboardInterrupt:
+        sys.exit("\nCancelled.")

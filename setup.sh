@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks and sets up the environment for md_note_saver.py and md2book.py on macOS / Linux.
+# Checks and sets up the environment for md_note_saver.py, md2book.py and md2book_ui.py (macOS / Linux).
 # Creates .venv next to this script and installs requirements.txt into it.
 # Usage: ./setup.sh            check and install anything missing
 #        ./setup.sh --check    only check, install nothing
@@ -174,7 +174,7 @@ else
 fi
 
 info "5. Scripts"
-for f in md_note_saver.py md2book.py requirements.txt; do
+for f in md_note_saver.py md2book.py md2book_ui.py requirements.txt; do
   if [ -f "$SCRIPT_DIR/$f" ]; then ok "$f"; else fail "$f not found next to setup.sh"; PROBLEMS=1; fi
 done
 chmod +x "$SCRIPT_DIR"/*.py 2>/dev/null
@@ -184,6 +184,7 @@ if [ "$PROBLEMS" -eq 0 ]; then
   printf '\033[32mAll set.\033[0m Run with:\n'
   echo "  .venv/bin/python md_note_saver.py     # note editor"
   echo "  .venv/bin/python md2book.py           # build EPUB + PDF from raw/"
+  echo "  .venv/bin/python md2book_ui.py        # same, with a window"
 else
   printf '\033[31mSetup incomplete\033[0m — see the messages above.\n'
   [ "$CHECK_ONLY" -eq 1 ] && echo "Run ./setup.sh without --check to install missing parts."
