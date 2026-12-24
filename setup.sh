@@ -128,7 +128,7 @@ fi
 
 info "3. Virtual environment (.venv) + packages"
 venv_ok() { [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -c 'import sys' >/dev/null 2>&1; }
-pkgs_ok() { "$VENV/bin/python" -c 'import markdown, pymupdf' >/dev/null 2>&1; }
+pkgs_ok() { "$VENV/bin/python" -c 'import pymupdf' >/dev/null 2>&1; }
 if ! has_python; then
   warn "Skipped (no python3)"
 else
@@ -148,7 +148,7 @@ else
   if venv_ok; then
     ok ".venv at $VENV"
     if ! pkgs_ok; then
-      warn "Packages missing (markdown, pymupdf)"
+      warn "Package missing (pymupdf)"
       run_install "$VENV/bin/python" -m pip install --upgrade pip -q && \
         run_install "$VENV/bin/python" -m pip install -r "$REQS"
     fi
@@ -156,9 +156,9 @@ else
       warn "Tkinter not visible inside .venv (fine for md2book.py)"
     fi
     if pkgs_ok; then
-      ok "markdown $("$VENV/bin/python" -c 'import markdown;print(markdown.__version__)'), pymupdf $("$VENV/bin/python" -c 'import pymupdf;print(pymupdf.VersionBind)')"
+      ok "pymupdf $("$VENV/bin/python" -c 'import pymupdf;print(pymupdf.VersionBind)')"
     else
-      fail "Packages are still missing"; PROBLEMS=1
+      fail "pymupdf is still missing"; PROBLEMS=1
     fi
   else
     [ "$CHECK_ONLY" -eq 1 ] && PROBLEMS=1 || { fail "Could not create .venv"; PROBLEMS=1; }
@@ -183,7 +183,7 @@ echo
 if [ "$PROBLEMS" -eq 0 ]; then
   printf '\033[32mAll set.\033[0m Run with:\n'
   echo "  .venv/bin/python md_note_saver.py     # note editor"
-  echo "  .venv/bin/python md2book.py           # build EPUB + PDF from raw/"
+  echo "  .venv/bin/python md2book.py           # build EPUB + PDF (with cover and contents) from raw/"
 else
   printf '\033[31mSetup incomplete\033[0m — see the messages above.\n'
   [ "$CHECK_ONLY" -eq 1 ] && echo "Run ./setup.sh without --check to install missing parts."
